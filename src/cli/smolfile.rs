@@ -90,7 +90,7 @@ pub fn build_create_params(
                 name,
                 labels: cli_labels,
                 image: cli_image,
-                entrypoint: cli_entrypoint.map(|e| vec![e]).unwrap_or_default(),
+                entrypoint: cli_entrypoint_override(cli_entrypoint).unwrap_or_default(),
                 cmd: cli_cmd,
                 cpus: cli_cpus,
                 mem: cli_mem,
@@ -164,11 +164,7 @@ pub fn build_create_params(
     let image = cli_image.or(sf.image);
 
     // Entrypoint: CLI > Smolfile
-    let entrypoint = if let Some(ep) = cli_entrypoint {
-        vec![ep]
-    } else {
-        sf.entrypoint
-    };
+    let entrypoint = cli_entrypoint_override(cli_entrypoint).unwrap_or(sf.entrypoint);
 
     // Cmd: CLI > Smolfile (full replacement, not append)
     let cmd = if cli_cmd.is_empty() { sf.cmd } else { cli_cmd };
@@ -415,6 +411,13 @@ pub struct PackConfig {
     pub secret_refs: std::collections::BTreeMap<String, smolvm::secrets::SecretRef>,
 }
 
+/// The entrypoint a `--entrypoint` flag contributes, if any. An empty string
+/// contributes nothing rather than an entrypoint of one empty argument, which
+/// the runtime would otherwise try to execute.
+fn cli_entrypoint_override(cli_entrypoint: Option<String>) -> Option<Vec<String>> {
+    cli_entrypoint.filter(|e| !e.is_empty()).map(|e| vec![e])
+}
+
 /// Resolve pack configuration by merging CLI flags with an optional Smolfile.
 ///
 /// Merge precedence:
@@ -443,7 +446,7 @@ pub fn resolve_pack_config(
         None => {
             return Ok(PackConfig {
                 image: cli_image,
-                entrypoint: cli_entrypoint.map(|e| vec![e]).unwrap_or_default(),
+                entrypoint: cli_entrypoint_override(cli_entrypoint).unwrap_or_default(),
                 cmd: vec![],
                 cpus: cli_cpus,
                 mem: cli_mem,
@@ -464,8 +467,8 @@ pub fn resolve_pack_config(
     let image = cli_image.or(sf.image);
 
     // Entrypoint: CLI > [artifact] > top-level
-    let entrypoint = if let Some(ep) = cli_entrypoint {
-        vec![ep]
+    let entrypoint = if let Some(ep) = cli_entrypoint_override(cli_entrypoint) {
+        ep
     } else if !artifact.entrypoint.is_empty() {
         artifact.entrypoint
     } else {
@@ -867,5 +870,63 @@ init = ["echo init"]
 
         let error = build_from_smolfile(path).err().unwrap().to_string();
         assert!(error.contains("requires pool_size"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod cli_entrypoint_tests {
+    use super::resolve_pack_config;
+
+    /// `--entrypoint ""` used to become an entrypoint of one empty string,
+    /// which the runtime then tried to execute. It must resolve to no
+    /// override at all.
+    #[test]
+    fn an_empty_cli_entrypoint_is_not_an_entrypoint() {
+        let cfg = resolve_pack_config(
+            Some("alpine".to_string()),
+            Some(String::new()),
+            1,
+            512,
+            None,
+            false,
+            None,
+        )
+        .expect("resolves");
+
+        assert!(cfg.entrypoint.is_empty(), "got {:?}", cfg.entrypoint);
+    }
+
+    /// Same through the Smolfile route, where the CLI value competes with an
+    /// [artifact] entrypoint: an empty flag must not shadow it.
+    #[test]
+    fn an_empty_cli_entrypoint_does_not_shadow_a_smolfile_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Smolfile");
+        std::fs::write(
+            &path,
+            "image = \"alpine\"\nentrypoint = [\"/from/smolfile\"]\n",
+        )
+        .expect("write");
+
+        let cfg = resolve_pack_config(None, Some(String::new()), 1, 512, None, false, Some(path))
+            .expect("resolves");
+
+        assert_eq!(cfg.entrypoint, vec!["/from/smolfile"]);
+    }
+
+    #[test]
+    fn a_real_cli_entrypoint_is_kept() {
+        let cfg = resolve_pack_config(
+            Some("alpine".to_string()),
+            Some("/app/run".to_string()),
+            1,
+            512,
+            None,
+            false,
+            None,
+        )
+        .expect("resolves");
+
+        assert_eq!(cfg.entrypoint, vec!["/app/run"]);
     }
 }
