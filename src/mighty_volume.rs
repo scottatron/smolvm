@@ -77,6 +77,8 @@ pub struct StorageVolume {
     pub attach_flags: Vec<String>,
     /// The filesystem to give the volume if it is blank.
     pub filesystem: Filesystem,
+    /// An Apple disk image in this engine's local state rather than a Mighty volume.
+    local_asif: bool,
 }
 
 impl StorageVolume {
@@ -101,6 +103,7 @@ impl StorageVolume {
             size_gib: size_gib.filter(|gib| *gib > 0),
             attach_flags: Vec::new(),
             filesystem: Filesystem::default(),
+            local_asif: false,
         })
     }
 
@@ -153,6 +156,12 @@ impl StorageVolume {
     /// paused. Past the limit the request is an error like any other the
     /// daemon gives; the daemon is not told, and may yet finish it.
     fn command_within(&self, line: &str, limit: std::time::Duration) -> Result<String> {
+        if self.local_asif {
+            return Err(Error::config(
+                "storage volume",
+                "this operation requires a Mighty volume",
+            ));
+        }
         let sock = self.daemon_dir.join("ctl.sock");
         let fail = |what: String| Error::agent("storage volume", what);
         let mut stream = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| {
@@ -398,7 +407,9 @@ pub fn forget_pause_lost(vm_dir: &Path) {
 /// back. A volume another host has attached in the meantime, even to read, is
 /// taken to have changed.
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
-    for mount in recorded_mounts(vm_dir)? {
+    let mounts = recorded_mounts(vm_dir)?;
+    refuse_local_asif(&mounts)?;
+    for mount in mounts {
         let name = &mount.volume.name;
         ensure_daemon(&mount.volume.daemon_dir)?;
         let left = std::fs::read_to_string(left_file(vm_dir, name))
@@ -932,6 +943,17 @@ pub fn check_log(log: &str) -> Result<()> {
 }
 
 impl StorageVolume {
+    /// Check that this machine's selected volume backend can be used.
+    pub fn ensure_backend(&self) -> Result<()> {
+        if self.local_asif {
+            #[cfg(target_os = "macos")]
+            return Ok(());
+            #[cfg(not(target_os = "macos"))]
+            return Err(Error::config("ASIF volume", "ASIF volumes require macOS"));
+        }
+        ensure_daemon(&self.daemon_dir)
+    }
+
     /// The log beyond this host the volume is attached with, if it has one.
     fn log(&self) -> Option<&str> {
         self.attach_flags
@@ -940,6 +962,59 @@ impl StorageVolume {
             .and_then(|at| self.attach_flags.get(at + 1))
             .map(String::as_str)
     }
+}
+
+/// An explicit API opt-in. Do not bypass a host's volume key policy or silently
+/// send a local volume operation to a configured Mighty store.
+pub fn asif_mount(
+    namespace: Option<&str>,
+    name: &str,
+    target: String,
+    size_gib: Option<u64>,
+    read_only: bool,
+) -> Result<Mount> {
+    if !cfg!(target_os = "macos") {
+        return Err(Error::config("ASIF volume", "ASIF volumes require macOS"));
+    }
+    check_target(&target)?;
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(Error::config("ASIF volume", "use a lowercase volume name"));
+    }
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    if settings.volumes.key_dir.is_some() || settings.volumes.key_command.is_some() {
+        return Err(Error::config(
+            "ASIF volume",
+            "local ASIF volumes do not support the configured volume key policy",
+        ));
+    }
+    let stored = stored_name(settings.volumes.require_namespace, namespace, name)?;
+    // Validate the unqualified name as well as the final namespaced name.
+    StorageVolume::new(name, None, size_gib)?;
+    if size_gib.is_some_and(|gib| gib == 0 || gib.checked_mul(1 << 30).is_none()) {
+        return Err(Error::config("ASIF volume", "invalid size in GiB"));
+    }
+    let mut volume = StorageVolume::new(&stored, None, size_gib)?;
+    volume.local_asif = true;
+    Ok(Mount {
+        volume,
+        target: target.trim_end_matches('/').to_string(),
+        read_only,
+    })
+}
+
+fn refuse_local_asif(mounts: &[Mount]) -> Result<()> {
+    if mounts.iter().any(|mount| mount.volume.local_asif) {
+        return Err(Error::config(
+            "ASIF volume",
+            "local ASIF volumes support stop and start, but not snapshot, pause, pack, or volume takeover",
+        ));
+    }
+    Ok(())
+}
+
+/// A host-local volume cannot be taken over from another host.
+pub fn validate_volume_takeover(mounts: &[Mount]) -> Result<()> {
+    refuse_local_asif(mounts)
 }
 
 /// The device of the volume that is the machine's storage disk, attached when
@@ -975,7 +1050,9 @@ const TAKE_FILE: &str = "take-volumes";
 /// Let the machine's next start take its volumes from a host that still has
 /// them. For a host that is gone: what it had not sent to the store is lost.
 pub fn take_volumes_at_next_start(vm_dir: &Path) -> Result<()> {
-    if recorded_mounts(vm_dir)?.is_empty() {
+    let mounts = recorded_mounts(vm_dir)?;
+    refuse_local_asif(&mounts)?;
+    if mounts.is_empty() {
         return Err(Error::config(
             "take volumes",
             "this machine mounts no volumes",
@@ -994,7 +1071,16 @@ pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
     // that goes into one may hold either: a field that did would be read
     // back as another field, or as another volume. Each caller checks what
     // it was given; this is for the caller that did not.
+    let mut names = std::collections::HashSet::new();
+    let mut targets = std::collections::HashSet::new();
     for mount in mounts {
+        if !names.insert(&mount.volume.name) || !targets.insert(mount.target.trim_end_matches('/'))
+        {
+            return Err(Error::config(
+                "storage volume",
+                "duplicate volume name or target",
+            ));
+        }
         if !mount.is_storage_disk() {
             check_target(&mount.target)?;
         }
@@ -1014,7 +1100,7 @@ pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
         .iter()
         .map(|m| {
             format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
                 m.volume.name,
                 m.volume.daemon_dir.display(),
                 m.volume
@@ -1024,7 +1110,8 @@ pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
                 m.volume.attach_flags.join(" "),
                 m.volume.filesystem.name(),
                 m.target,
-                if m.read_only { "ro" } else { "rw" }
+                if m.read_only { "ro" } else { "rw" },
+                if m.volume.local_asif { "\tasif" } else { "" }
             )
         })
         .collect();
@@ -1042,7 +1129,9 @@ pub fn recorded_mounts(vm_dir: &Path) -> Result<Vec<Mount>> {
     text.lines()
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
-            let [name, dir, size, flags, filesystem, target, mode] = fields[..] else {
+            let local_asif = matches!(fields.as_slice(), [_, _, _, _, _, _, _, "asif"]);
+            let plain = if local_asif { &fields[..7] } else { &fields };
+            let [name, dir, size, flags, filesystem, target, mode] = *plain else {
                 return Err(Error::agent(
                     "storage volume",
                     "a machine's record of its volumes is damaged".to_string(),
@@ -1050,6 +1139,7 @@ pub fn recorded_mounts(vm_dir: &Path) -> Result<Vec<Mount>> {
             };
             let mut volume = StorageVolume::new(name, Some(Path::new(dir)), size.parse().ok())?
                 .with_filesystem(filesystem.parse()?);
+            volume.local_asif = local_asif;
             volume.attach_flags = flags.split_whitespace().map(str::to_string).collect();
             Ok(Mount {
                 volume,
@@ -1131,11 +1221,23 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
     // Asked for once, for the start that follows (`machine start
     // --take-volumes`), and not kept: the next start is careful again.
     let take = std::fs::remove_file(records_dir(vm_dir).join(TAKE_FILE)).is_ok();
-    for mount in recorded_mounts(vm_dir)? {
+    let mounts = recorded_mounts(vm_dir)?;
+    if take {
+        refuse_local_asif(&mounts)?;
+    }
+    for mount in mounts {
         // Before the volume is taken: a machine that cannot reach a daemon
         // has taken nothing, and has nothing to give back when it is deleted.
-        ensure_daemon(&mount.volume.daemon_dir)?;
+        mount.volume.ensure_backend()?;
         hold(vm_dir, &mount.volume.name)?;
+        #[cfg(target_os = "macos")]
+        if mount.volume.local_asif {
+            if let Err(error) = crate::asif_volume::ensure_image(&records_dir(vm_dir), &mount) {
+                release_hold(vm_dir, &mount.volume.name);
+                return Err(error);
+            }
+            continue;
+        }
         if let Err(error) = prepare_mount(vm_dir, &mount, take) {
             // It has not been attached for this machine, so the machine does
             // not have it.
@@ -1524,6 +1626,21 @@ pub fn mount_devices(vm_dir: &Path) -> Result<Vec<MountDisk>> {
         // The storage disk is attached in the storage disk's place.
         .filter(|mount| !mount.is_storage_disk())
         .map(|mount| {
+            #[cfg(target_os = "macos")]
+            if mount.volume.local_asif {
+                if !holds(vm_dir, &mount.volume.name) {
+                    return Err(Error::agent(
+                        "ASIF volume",
+                        "machine does not hold the volume",
+                    ));
+                }
+                return Ok(MountDisk {
+                    path: crate::asif_volume::attach(&records_dir(vm_dir), &mount.volume.name)?,
+                    target: mount.target,
+                    read_only: mount.read_only,
+                    format: (!mount.read_only).then(|| mount.volume.filesystem.name()),
+                });
+            }
             let (path, format) = match mount.volume.served()? {
                 // The host gave a blank device its filesystem before the launch.
                 Served::Device(device) => (device, None),
@@ -1564,6 +1681,12 @@ pub struct MountDisk {
 /// machine's directory is the machine's to rewrite and is not followed here.
 pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     for mount in recorded_mounts(vm_dir)? {
+        if mount.volume.local_asif {
+            return Err(Error::config(
+                "ASIF volume",
+                "a local ASIF VM must run under the engine's user",
+            ));
+        }
         match mount.volume.served()? {
             Served::Device(device) => {
                 std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
@@ -1651,6 +1774,7 @@ fn clone_name(
 /// yet sent to the store.
 pub fn snapshot_for_branches(source_dir: &Path) -> Result<()> {
     let mounts = recorded_mounts(source_dir)?;
+    refuse_local_asif(&mounts)?;
     if mounts.is_empty() {
         return Ok(());
     }
@@ -1681,6 +1805,7 @@ pub fn snapshot_for_branches(source_dir: &Path) -> Result<()> {
 /// deleted with it.
 pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Result<()> {
     let mounts = recorded_mounts(source_dir)?;
+    refuse_local_asif(&mounts)?;
     if mounts.is_empty() {
         return Ok(());
     }
@@ -1792,6 +1917,7 @@ pub fn snapshot_for_checkpoint(
     vm_dir: &Path,
 ) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
     let mounts = recorded_mounts(vm_dir)?;
+    refuse_local_asif(&mounts)?;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
@@ -1830,7 +1956,9 @@ pub fn snapshot_for_checkpoint(
 /// the volume is taken there as a stopped machine's would be: refused while
 /// anything still has it.
 pub fn of_paused(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
-    Ok(recorded_mounts(vm_dir)?
+    let mounts = recorded_mounts(vm_dir)?;
+    refuse_local_asif(&mounts)?;
+    Ok(mounts
         .into_iter()
         .map(|mount| smolvm_pack::format::CheckpointVolume {
             name: mount.volume.name.clone(),
@@ -1955,6 +2083,7 @@ pub fn for_pack(
 /// until someone deletes them: a pack that names them needs them.
 fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
     let mounts = recorded_mounts(vm_dir)?;
+    refuse_local_asif(&mounts)?;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
@@ -2058,6 +2187,16 @@ pub fn release_after_stop(vm_dir: &Path) {
         // for it and was refused, or never started, has nothing to release:
         // detaching here would take the disk from under the machine using it.
         if holds(vm_dir, &mount.volume.name) {
+            #[cfg(target_os = "macos")]
+            if mount.volume.local_asif {
+                match crate::asif_volume::eject(&records_dir(vm_dir), &mount.volume.name) {
+                    Ok(()) => release_hold(vm_dir, &mount.volume.name),
+                    Err(error) => {
+                        tracing::warn!(volume = %mount.volume.name, %error, "could not eject local ASIF volume")
+                    }
+                }
+                continue;
+            }
             // How it was left, for a paused machine's resume to hold the
             // volume to ([`attach_as_left`]).
             let record = left_file(vm_dir, &mount.volume.name);

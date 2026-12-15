@@ -1911,7 +1911,8 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             .saturating_sub(resources.volume_mounts.len());
         for (i, (disk_path, read_only, format)) in extra_disks.iter().enumerate() {
             #[cfg(unix)]
-            let volume_device = i >= first_volume
+            let volume_device = cfg!(target_os = "linux")
+                && i >= first_volume
                 && std::fs::metadata(disk_path)
                     .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
             #[cfg(not(unix))]

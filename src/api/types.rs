@@ -1182,6 +1182,9 @@ pub struct NamedVolumeSpec {
     /// keeps its size.
     #[serde(default)]
     pub size_gb: Option<u64>,
+    /// Use a host-local Apple Sparse Image Format disk on macOS.
+    #[serde(default)]
+    pub asif: bool,
 }
 
 /// Request to create a new machine.
@@ -1218,8 +1221,8 @@ pub struct CreateMachineRequest {
     #[schema(example = json!(["/var/lib/docker", "/var/lib/containerd"]))]
     pub disk_volumes: Vec<String>,
     /// Named volumes the machine mounts: disks kept in the host's volume
-    /// store, which outlive the machine (the CLI's `-v NAME:/path`). Linux
-    /// hosts with a volume store set; not with `from` or `registryRef`.
+    /// store, which outlive the machine. On macOS, request `asif: true` for
+    /// a named disk local to this engine. Not with `from` or `registryRef`.
     #[serde(default)]
     pub volumes: Vec<NamedVolumeSpec>,
     /// The namespace the machine's volumes are in: the tenant it belongs to.

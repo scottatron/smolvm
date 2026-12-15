@@ -3258,6 +3258,15 @@ async fn create_machine_to_end(
         .into_iter()
         .map(|volume| {
             crate::mighty_volume::check_target(&volume.target)?;
+            if volume.asif {
+                return crate::mighty_volume::asif_mount(
+                    volume_namespace.as_deref(),
+                    &volume.name,
+                    volume.target,
+                    volume.size_gb,
+                    volume.read_only,
+                );
+            }
             let (stored, key) =
                 crate::mighty_volume::in_namespace(volume_namespace.as_deref(), &volume.name)?;
             Ok(crate::mighty_volume::Mount {
@@ -3314,8 +3323,15 @@ async fn create_machine_to_end(
         ));
     }
     #[cfg(unix)]
+    if take_volumes {
+        crate::mighty_volume::validate_volume_takeover(&volume_mounts)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
+    #[cfg(unix)]
     for mount in &volume_mounts {
-        crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
+        mount
+            .volume
+            .ensure_backend()
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     }
 
