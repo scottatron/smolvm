@@ -1165,12 +1165,15 @@ fn holder_file(vm_dir: &Path, volume: &str) -> PathBuf {
 /// on this host has it: a volume has one writer, and two machines given the
 /// same device would each write it as if alone.
 fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
+    hold_at(vm_dir, volume, &holder_file(vm_dir, volume), false)
+}
+
+fn hold_at(vm_dir: &Path, volume: &str, file: &Path, durable: bool) -> Result<()> {
     let me = vm_dir
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let file = holder_file(vm_dir, volume);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1184,30 +1187,50 @@ fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if let Ok(holder) = std::fs::read_to_string(&file) {
-        let holder = holder.trim();
-        let theirs = records_dir(vm_dir).with_file_name(holder);
-        if !holder.is_empty() && holder != me && theirs.exists() {
-            return Err(Error::agent_conflict(
+    match std::fs::read_to_string(file) {
+        Err(error) if durable && error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error.into());
+        }
+        Err(_) => (),
+        Ok(holder) => {
+            let holder = holder.trim();
+            if durable && holder.is_empty() {
+                return Err(Error::config("attach volume", "empty ASIF holder record"));
+            }
+            if durable && holder == me {
+                return Ok(());
+            }
+            let theirs = records_dir(vm_dir).with_file_name(holder);
+            if !holder.is_empty() && holder != me && (durable || theirs.exists()) {
+                return Err(Error::agent_conflict(
                 "attach volume".to_string(),
                 format!(
                     "volume '{volume}' is mounted by another machine on this host (its data directory is '{holder}'); stop that machine first"
                 ),
             ));
+            }
         }
     }
-    std::fs::write(&file, me)?;
+    if durable {
+        crate::nofollow::replace_file(file, me.as_bytes(), 0o600)?;
+    } else {
+        std::fs::write(file, me)?;
+    }
     Ok(())
 }
 
 /// Whether the machine in `vm_dir` is the one that has `volume`.
 fn holds(vm_dir: &Path, volume: &str) -> bool {
+    holds_at(vm_dir, &holder_file(vm_dir, volume))
+}
+
+fn holds_at(vm_dir: &Path, file: &Path) -> bool {
     let me = vm_dir
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    std::fs::read_to_string(holder_file(vm_dir, volume)).is_ok_and(|holder| holder.trim() == me)
+    std::fs::read_to_string(file).is_ok_and(|holder| holder.trim() == me)
 }
 
 fn release_hold(vm_dir: &Path, volume: &str) {
@@ -1229,15 +1252,17 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
         // Before the volume is taken: a machine that cannot reach a daemon
         // has taken nothing, and has nothing to give back when it is deleted.
         mount.volume.ensure_backend()?;
-        hold(vm_dir, &mount.volume.name)?;
         #[cfg(target_os = "macos")]
         if mount.volume.local_asif {
-            if let Err(error) = crate::asif_volume::ensure_image(&records_dir(vm_dir), &mount) {
-                release_hold(vm_dir, &mount.volume.name);
+            let holder = crate::asif_volume::holder_file(&mount.volume.name)?;
+            hold_at(vm_dir, &mount.volume.name, &holder, true)?;
+            if let Err(error) = crate::asif_volume::ensure_image(&mount) {
+                let _ = std::fs::remove_file(holder);
                 return Err(error);
             }
             continue;
         }
+        hold(vm_dir, &mount.volume.name)?;
         if let Err(error) = prepare_mount(vm_dir, &mount, take) {
             // It has not been attached for this machine, so the machine does
             // not have it.
@@ -1628,14 +1653,15 @@ pub fn mount_devices(vm_dir: &Path) -> Result<Vec<MountDisk>> {
         .map(|mount| {
             #[cfg(target_os = "macos")]
             if mount.volume.local_asif {
-                if !holds(vm_dir, &mount.volume.name) {
+                let holder = crate::asif_volume::holder_file(&mount.volume.name)?;
+                if !holds_at(vm_dir, &holder) {
                     return Err(Error::agent(
                         "ASIF volume",
                         "machine does not hold the volume",
                     ));
                 }
                 return Ok(MountDisk {
-                    path: crate::asif_volume::attach(&records_dir(vm_dir), &mount.volume.name)?,
+                    path: crate::asif_volume::attach(&mount.volume.name)?,
                     target: mount.target,
                     read_only: mount.read_only,
                     format: (!mount.read_only).then(|| mount.volume.filesystem.name()),
@@ -2186,17 +2212,26 @@ pub fn release_after_stop(vm_dir: &Path) {
         // Only the machine that has the volume lets it go. One that asked
         // for it and was refused, or never started, has nothing to release:
         // detaching here would take the disk from under the machine using it.
-        if holds(vm_dir, &mount.volume.name) {
-            #[cfg(target_os = "macos")]
-            if mount.volume.local_asif {
-                match crate::asif_volume::eject(&records_dir(vm_dir), &mount.volume.name) {
-                    Ok(()) => release_hold(vm_dir, &mount.volume.name),
-                    Err(error) => {
-                        tracing::warn!(volume = %mount.volume.name, %error, "could not eject local ASIF volume")
+        #[cfg(target_os = "macos")]
+        if mount.volume.local_asif {
+            let release = (|| -> Result<()> {
+                let holder = crate::asif_volume::holder_file(&mount.volume.name)?;
+                if holds_at(vm_dir, &holder) {
+                    crate::asif_volume::eject(&mount.volume.name)?;
+                    match std::fs::remove_file(holder) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.into()),
                     }
                 }
-                continue;
+                Ok(())
+            })();
+            if let Err(error) = release {
+                tracing::warn!(volume = %mount.volume.name, %error, "could not release local ASIF volume");
             }
+            continue;
+        }
+        if holds(vm_dir, &mount.volume.name) {
             // How it was left, for a paused machine's resume to hold the
             // volume to ([`attach_as_left`]).
             let record = left_file(vm_dir, &mount.volume.name);

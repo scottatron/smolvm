@@ -13,18 +13,36 @@ fn fail(message: impl Into<String>) -> Error {
     Error::agent("ASIF volume", message)
 }
 
-fn image_path(records: &Path, name: &str) -> Result<PathBuf> {
-    let root = records
-        .parent()
-        .ok_or_else(|| fail("no volume state directory"))?;
-    let store = root.join(".asif");
+fn store_dir() -> Result<PathBuf> {
+    let store = smolvm_paths::data_local_dir()
+        .ok_or_else(|| fail("no local application data directory"))?
+        .join("smolvm/asif-volumes");
     match std::fs::symlink_metadata(&store) {
         Ok(metadata) if metadata.is_dir() => (),
         Ok(_) => return Err(fail("the ASIF store must be a directory")),
         Err(error) if error.kind() == ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
-    Ok(store.join(format!("{name}.asif")))
+    Ok(store)
+}
+
+fn image_path(name: &str) -> Result<PathBuf> {
+    Ok(store_dir()?.join(format!("{name}.asif")))
+}
+
+pub(crate) fn holder_file(name: &str) -> Result<PathBuf> {
+    let store = store_dir()?;
+    let parent = store.parent().ok_or_else(|| fail("no ASIF store parent"))?;
+    std::fs::create_dir_all(parent)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&store) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    if !std::fs::symlink_metadata(&store)?.is_dir() {
+        return Err(fail("the ASIF store must be a directory"));
+    }
+    Ok(store.join(format!(".{name}.holder")))
 }
 
 fn diskutil(command: &mut Command) -> Result<Output> {
@@ -51,8 +69,8 @@ fn image_exists(image: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) fn ensure_image(records: &Path, mount: &Mount) -> Result<()> {
-    let image = image_path(records, &mount.volume.name)?;
+pub(crate) fn ensure_image(mount: &Mount) -> Result<()> {
+    let image = image_path(&mount.volume.name)?;
     if image_exists(&image)? {
         return Ok(());
     }
@@ -64,14 +82,6 @@ pub(crate) fn ensure_image(records: &Path, mount: &Mount) -> Result<()> {
     let directory = image
         .parent()
         .ok_or_else(|| fail("no image parent directory"))?;
-    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => (),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error.into()),
-    }
-    if !std::fs::symlink_metadata(directory)?.is_dir() {
-        return Err(fail("the ASIF store must be a directory"));
-    }
     let staging = tempfile::tempdir_in(directory)?;
     let pending = staging.path().join("volume.asif");
     let size = format!("{}GiB", mount.volume.size_gib.unwrap_or(20));
@@ -108,8 +118,8 @@ fn whole_disk(entities: &serde_json::Value) -> Result<PathBuf> {
     }
 }
 
-pub(crate) fn attach(records: &Path, name: &str) -> Result<PathBuf> {
-    let image = image_path(records, name)?;
+pub(crate) fn attach(name: &str) -> Result<PathBuf> {
+    let image = image_path(name)?;
     if !image_exists(&image)? {
         return Err(fail(format!("{} is missing", image.display())));
     }
@@ -143,9 +153,9 @@ pub(crate) fn attach(records: &Path, name: &str) -> Result<PathBuf> {
     whole_disk(&entities)
 }
 
-pub(crate) fn eject(records: &Path, name: &str) -> Result<()> {
-    if image_exists(&image_path(records, name)?)? {
-        let device = attach(records, name)?;
+pub(crate) fn eject(name: &str) -> Result<()> {
+    if image_exists(&image_path(name)?)? {
+        let device = attach(name)?;
         diskutil(Command::new("/usr/sbin/diskutil").arg("eject").arg(device))?;
     }
     Ok(())
